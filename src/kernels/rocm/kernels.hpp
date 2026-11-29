@@ -239,12 +239,6 @@ void QuantizeQ8Tiled(const float* x, void* out, std::size_t batch,
                      std::size_t k, hipStream_t stream);
 bool W8A8Gemm(const void* w, const void* x_tiled, float* out, std::size_t batch,
               std::size_t m, std::size_t k, hipStream_t stream);
-/// Native wave64 launch, selected by W8A8Gemm for wide output projections.
-/// Resolve the kernel before serving, without executing a projection.
-hipError_t PrepareW8A8GemmWave64();
-void W8A8GemmWave64(const void* w, const void* x_tiled, float* out,
-                    std::size_t batch, std::size_t m, std::size_t k,
-                    hipStream_t stream);
 
 /// Q8_0 HC down projection [320,10240], SiLU(x / 4), then F16 output.
 /// Matches the separate operators' rounding. Supports at least 96 tokens.
@@ -727,6 +721,12 @@ void RemapDraftIds(std::uint32_t* ids, std::uint32_t n, std::uint32_t prefix,
 
 /// Number of IDs in each of the two selection buffers.
 std::uint32_t MtpCandidateWorkspaceSize(std::uint32_t vocab);
+
+/// Expands a stage-run Q6_K logits head to Q8_0 rows (draft tables copy
+/// head rows, which the Q6_K layout cannot address). Load-time only: one
+/// block per 256-element superblock of `rows` x `cols`.
+bool Q6KToQ8_0(const void* q6k, void* q8_0, std::uint64_t rows,
+               std::uint64_t cols, hipStream_t stream);
 
 /// Exact MTP top-64 selection, descending score with lowest-token-ID ties.
 /// Nonfinite scores become -infinity. Both ID buffers have room for

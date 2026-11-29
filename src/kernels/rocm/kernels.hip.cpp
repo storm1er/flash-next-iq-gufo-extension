@@ -7745,12 +7745,9 @@ bool W8A8Gemm(const void* w, const void* x_tiled, float* out, std::size_t batch,
   if (m == 0 || k == 0 || batch == 0 || k % 32 != 0) {
     return false;
   }
-  // Qwen's wave64 matrix kernel with four row groups improves the model's
-  // large output projections while preserving every K32 accumulator update.
-  if (batch >= 1024 && m == 2560 && k == 6144) {
-    W8A8GemmWave64(w, x_tiled, out, batch, m, k, stream);
-    return true;
-  }
+  // Qwen's matrix kernel with four row groups (below) already covers the
+  // model's large output projections; the old engine's wave64 variant needed
+  // the vendored tiled-Q8 tier and is not used by the stage routes.
   // A 128-token macro tile is the throughput configuration; short chunks
   // would leave most of it idle and take the 64-token variant. A narrow
   // projection (the 320-row mixer down over K = 10240) gets 64-row tiles so
@@ -9898,6 +9895,102 @@ void MtpTopCandidates(const float* logits, std::uint32_t* ids,
     throw std::invalid_argument("invalid MTP candidate scores");
   SelectMtpCandidates<kMtpCandidates>(logits, ids, scratch_ids, scores, vocab,
                                       stream);
+}
+
+/// Q6_K superblock layout (GGML storage: ql 128, qh 64, scales 16, d 2). The
+/// row decoder matches core's `quant::DequantizeQ6_K` (validated against it
+/// in tests/iq_ops_test.cpp); the Q8_0 encoder (struct `Q8_0Block` above)
+/// matches llama.cpp's reference quantizer so the draft tables' row reads
+/// decode equal values.
+struct alignas(2) Q6KBlock {
+  std::uint8_t ql[128];
+  std::uint8_t qh[64];
+  std::int8_t scales[16];
+  __half d;
+};
+static_assert(sizeof(Q6KBlock) == 210);
+
+__global__ void Q6KToQ8_0Kernel(const Q6KBlock* __restrict__ src,
+                                Q8_0Block* __restrict__ dst,
+                                std::size_t blocks) {
+  const std::size_t block = blockIdx.x;
+  if (block >= blocks) {
+    return;
+  }
+  const Q6KBlock in = src[block];
+  __shared__ float values[256];
+  const std::size_t i = threadIdx.x;
+  {
+    const std::size_t half = i / 128;
+    const std::size_t within_half = i % 128;
+    const std::size_t segment = within_half / 32;
+    const std::size_t lane = within_half % 32;
+    const std::size_t ql_base = half * 64;
+    const std::uint8_t qh = in.qh[(half * 32) + lane];
+    std::uint8_t low = 0;
+    std::uint8_t high = 0;
+    switch (segment) {
+      case 0:
+        low = in.ql[ql_base + lane] & 0x0FU;
+        high = qh & 0x03U;
+        break;
+      case 1:
+        low = in.ql[ql_base + 32 + lane] & 0x0FU;
+        high = (qh >> 2U) & 0x03U;
+        break;
+      case 2:
+        low = in.ql[ql_base + lane] >> 4U;
+        high = (qh >> 4U) & 0x03U;
+        break;
+      default:
+        low = in.ql[ql_base + 32 + lane] >> 4U;
+        high = (qh >> 6U) & 0x03U;
+        break;
+    }
+    const std::size_t scale_index = (half * 8) + (lane / 16) + (segment * 2);
+    const auto quant =
+        static_cast<std::int8_t>(static_cast<int>((high << 4U) | low) - 32);
+    values[i] = __half2float(in.d) * static_cast<float>(in.scales[scale_index]) *
+                static_cast<float>(quant);
+  }
+  __syncthreads();
+  if (i < 8) {
+    const float* row = values + i * 32;
+    float amax = 0.0F;
+    float max = 0.0F;
+    for (int j = 0; j < 32; ++j) {
+      const float v = row[j];
+      if (amax < fabsf(v)) {
+        amax = fabsf(v);
+        max = v;
+      }
+    }
+    const float d = max > 0 ? (amax / 127.0F) : (amax != 0 ? -amax : amax);
+    const float recip = 1.0F / d;
+    Q8_0Block out;
+    out.d = __float2half(d);
+    for (int j = 0; j < 32; ++j) {
+      const float v = row[j] * recip;
+      out.qs[j] = static_cast<std::int8_t>(v < 0.0F ? v - 0.5F : v + 0.5F);
+    }
+    dst[block * 8 + i] = out;
+  }
+}
+
+bool Q6KToQ8_0(const void* q6k, void* q8_0, std::uint64_t rows,
+               std::uint64_t cols, hipStream_t stream) {
+  if (q6k == nullptr || q8_0 == nullptr || cols % 256 != 0) {
+    return false;
+  }
+  const std::size_t blocks =
+      static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols / 256);
+  if (blocks == 0 || blocks > static_cast<std::size_t>(0x7FFFFFFF)) {
+    return false;
+  }
+  Q6KToQ8_0Kernel<<<static_cast<unsigned>(blocks), 256, 0, stream>>>(
+      static_cast<const Q6KBlock*>(q6k), static_cast<Q8_0Block*>(q8_0),
+      blocks);
+  return hipGetLastError() == hipSuccess;
 }
 
 }  // namespace gufo::models::flash_next_iq::rocm

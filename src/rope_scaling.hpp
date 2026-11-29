@@ -1,5 +1,5 @@
-#ifndef GUFO_MODELS_QWEN38_FLASH_NEXT_ROPE_SCALING_HPP_
-#define GUFO_MODELS_QWEN38_FLASH_NEXT_ROPE_SCALING_HPP_
+#ifndef FNIQ_ROPE_SCALING_HPP_
+#define FNIQ_ROPE_SCALING_HPP_
 
 #include <cstdint>
 #include <optional>
@@ -103,4 +103,4 @@ QFN_HOST_DEVICE inline float YarnPairMultiplier(const YarnRope& yarn,
 
 }  // namespace gufo::models::flash_next_iq
 
-#endif  // GUFO_MODELS_QWEN38_FLASH_NEXT_ROPE_SCALING_HPP_
+#endif  // FNIQ_ROPE_SCALING_HPP_
