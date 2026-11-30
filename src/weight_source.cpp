@@ -18,6 +18,7 @@
 #include <gufo/ext/families/qwen/models/flash_next/weights.hpp>
 #include <gufo/ext/families/qwen/text/tokenizer.hpp>
 #include <gufo/ext/gguf_identity.hpp>
+#include <gufo/ext/sha256.hpp>
 
 #include "iq_format.hpp"
 #include "kernels/rocm/kernels.hpp"
@@ -34,6 +35,11 @@ using fn::MtpWeights;
 using fn::TensorRef;
 using fnm::HcMixer;
 using fnm::LayerWeights;
+
+/// Bump when a kernel or route change alters the arithmetic of a pass: disk
+/// and RAM snapshots written by other revisions then miss instead of
+/// restoring state these kernels would not have produced.
+constexpr const char* kArithmeticRevision = "flash_next_iq/arith-1";
 
 /// Formats a stage can run through this extension's kernels as `format_state`
 /// tensors: the Q6_K/Q4_K/Q5_0 trunk projections and logits head, and every
@@ -520,14 +526,17 @@ public:
   }
 
   [[nodiscard]] std::string Identity() const override {
-    // The artifact is a GGUF file, so its full-content hash is exactly the
-    // disk cache identity the runtime's GGUF path would use (and core caches
-    // the digest per file, so later launches reuse it).
+    // The GGUF's full-content hash (core caches the digest per file, so
+    // later launches reuse it), salted with this extension's arithmetic
+    // revision: a snapshot restores only into the kernels that wrote it.
     if (!reader_) {
       return {};
     }
     try {
-      return core::GgufIdentityHex(*reader_);
+      const std::string seed =
+          core::GgufIdentityHex(*reader_) + ":" + kArithmeticRevision;
+      return crypto::Sha256Hex(
+          {reinterpret_cast<const std::uint8_t*>(seed.data()), seed.size()});
     } catch (const std::exception&) {
       return {};
     }

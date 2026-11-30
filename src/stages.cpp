@@ -40,6 +40,21 @@ constexpr std::uint32_t kVecBatch = 8;
   return phase == Phase::kPrompt && rows > kVecBatch;
 }
 
+/// Dense projections take the prefill route on every prompt pass of a
+/// trunk format (Q6_K, and the Q8_0 down of a Q6_K shared expert), as the
+/// runtime's GGUF projections do (MatrixRows): a cache hit that leaves a
+/// short suffix then computes it with the same arithmetic as a full
+/// prefill. Decode and verification keep the single-row GEMV arithmetic.
+/// The logits head projects only the rows that need logits, whose count
+/// does not follow the pass, and the other formats keep the matrix route
+/// for wide passes only.
+[[nodiscard]] bool DensePrefillRoute(Phase phase, GgmlType type,
+                                     std::uint32_t rows, bool head) {
+  return phase == Phase::kPrompt &&
+         (rows > kVecBatch ||
+          (!head && (type == GgmlType::kQ6_K || type == GgmlType::kQ8_0)));
+}
+
 /// The GGML encoding of an uploaded tensor: the recorded IQ format for
 /// stage-run tensors, the raw type for native GGUF ones (a layer's down
 /// experts are Q8_0 while its gate/up are IQ3_S in the 2026-10 UD release;
@@ -83,6 +98,7 @@ public:
   bool Attach(const fn::Attachment& attachment, std::string* error) override {
     const fn::Limits& limits = attachment.limits;
     hidden_cols_ = HiddenCols(limits);
+    head_data_ = limits.output.data();
     wide_half_cols_ = WideHalfCols(limits);
     wide_half_rows_ = limits.max_batch;
     wide_half_ = wide_half_cols_ == 0 || attachment.scratch == nullptr
@@ -356,7 +372,7 @@ private:
              const float* x, float* out, std::uint32_t n_tokens,
              std::uint64_t m, std::uint64_t k) {
     const std::uint32_t rows = n_tokens;
-    if (WidePrefill(ctx.phase, rows)) {
+    if (DensePrefillRoute(ctx.phase, type, rows, w == head_data_)) {
       if (type == GgmlType::kQ6_K && k % 256 == 0) {
         const __half* x_half = HalfInput(ctx, x, rows, k);
         if (x_half != nullptr &&
@@ -747,6 +763,7 @@ private:
 
   /// Per-pass tile-map geometry, produced by RouteHints and consumed by the
   /// gate/up/down launches of the same pass.
+  const void* head_data_ = nullptr;
   std::uint64_t hidden_cols_ = 0;
   std::uint64_t wide_half_cols_ = 0;
   std::uint32_t wide_half_rows_ = 0;
