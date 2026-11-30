@@ -61,7 +61,8 @@ jobs:
           apt-get install -y --no-install-recommends software-properties-common gpg-agent
           add-apt-repository -y ppa:lemonade-team/stable
           apt-get update
-          apt-get install -y --no-install-recommends libxrt-dev
+          # XRT's public headers include <uuid/uuid.h>.
+          apt-get install -y --no-install-recommends libxrt-dev uuid-dev
           # Gufo's Rust components need the toolchain its rust-toolchain.toml
           # pins (newer than Ubuntu's cargo); rustup installs it on first use.
           curl -fsS --proto '=https' --tlsv1.2 https://sh.rustup.rs |
