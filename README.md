@@ -15,8 +15,24 @@ at least one routed-expert tensor uses an IQ/narrow-bit format and it can run ev
 the two never compete for a file. GGML `Q2_0` (two UD 3.1 layers) is a type Gufo core does not size: the
 provider sets `accepts_unsized_tensors` and sizes and decodes it itself.
 
+Since 0.3 the extension runs on Gufo's shared Flash-Next runtime (`"depends": ["qwen38_flash_next"]`, the
+experimental `<gufo/ext/families/qwen/models/flash_next/>` headers). Passes, KV and recurrent state, MTP,
+rollback, snapshots, sampling, vision and every GGUF tensor the runtime can run stay Gufo's. The extension
+adds only:
+
+- a `WeightSource` that binds the GGUF, tags the tensors Gufo cannot run (IQ-family and narrow-bit routed
+  experts, the Q6_K/Q4_K/Q5_0 trunk projections and logits head) and uploads their raw GGML blocks, expands
+  the IQ4_XS token embedding to F32 at load, and gives the MTP drafter a Q8_0 copy of a Q6_K logits head;
+- `Stages` overrides: `Linear`/`LinearGroup` for the tagged dense projections and routed experts, and
+  `MoeFfn` for layers with tagged experts (vector kernels at decode widths, tiled MMQ and compacted F16 WMMA
+  tiles at prefill widths);
+- the kernels those stages call (`src/kernels/rocm/`), including the GGML-derived MMQ tier (`mmq/`).
+
+Every fix and speed-up to Flash-Next in Gufo reaches this extension on the next pin bump.
+
 - **Maintainer:** [@storm1er](https://github.com/storm1er) — issues and pull requests on this repository.
-- **Gufo:** 0.34.0 (extension API `>= 0.3.0`), tested with v0.34.0 `2845939b` and `main` `5ace393c`.
+- **Gufo:** 0.37 or later (extension API `>= 0.3.46`); pinned and tested with v0.38.1 `512920a9`, builds
+  and passes the operator tests against v0.37.0. 0.2.x is the release for Gufo 0.34.
 - **Platforms:** Linux x86-64, AMD `gfx1151` (Strix Halo), ROCm 10.
 - **License:** MIT (source). Model weights: [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE);
   this repository ships no weights.
@@ -41,7 +57,7 @@ projector (0.9 GB). Use the `Q8_0` drafter: it accepts noticeably more draft tok
 
 ### Install as a module (recommended)
 
-Into an installed Gufo 0.34 (the `gufo-runtime` container, Nix `#sdk`, or a source build's SDK; see
+Into an installed Gufo 0.37+ (the `gufo-runtime` container, Nix `#sdk`, or a source build's SDK; see
 [Gufo extensions](https://github.com/gufo-org/gufo/blob/main/docs/extensions.md)):
 
 ```sh
@@ -58,7 +74,7 @@ gufo serve --host 0.0.0.0 --port 8080 llm \
 With the stock container, keep the module store in a volume and run the server with the same store:
 
 ```sh
-IMG=ghcr.io/gufo-org/toolboxes/gufo-runtime:0.34.0
+IMG=ghcr.io/gufo-org/toolboxes/gufo-runtime:0.38.1
 STORE="-v gufo-extensions:/ext -e GUFO_EXTENSIONS_DIR=/ext"
 docker run --rm --user 0:0 $STORE -v "$PWD:/src:ro" $IMG gufo extension install /src --yes
 docker run --rm --user 0:0 $STORE --device /dev/kfd --device /dev/dri \
@@ -67,10 +83,9 @@ docker run --rm --user 0:0 $STORE --device /dev/kfd --device /dev/dri \
   $IMG gufo serve --host 0.0.0.0 --port 8080 llm ...   # as above
 ```
 
-In `gufo-runtime:0.34.0`, Git and registry sources (`@<commit>`, `flash_next_iq`) fail with "SSL
-certificate ... unable to get local issuer certificate": the image's Git has no CA bundle. Mount the host's,
-e.g. `-v /etc/ssl/certs:/etc/ssl/certs:ro -e GIT_SSL_CAINFO=/etc/ssl/certs/ca-certificates.crt
--e SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt`; local directories need nothing.
+Runtime images before 0.38 have no CA bundle for Git and registry sources (`@<commit>`, `flash_next_iq`
+fail with "SSL certificate ... unable to get local issuer certificate"); there, mount the host's, e.g.
+`-v /etc/ssl/certs:/etc/ssl/certs:ro -e SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt`.
 
 Under Docker, run as root (`--user 0:0`): as the image's unprivileged `gufo` user the 80 GiB weight upload
 fails to allocate its pinned staging buffer ("weight upload staging allocation failed"). Rootless Podman
@@ -78,7 +93,7 @@ with `--userns=keep-id`, as in Gufo's toolbox README, has not been tested with t
 
 ### Prebuilt containers
 
-CI publishes `gufo` v0.34.0 with this extension compiled in, slim (host `/opt/rocm` mounted read-only)
+CI publishes `gufo` v0.38.1 with this extension compiled in, slim (host `/opt/rocm` mounted read-only)
 and ROCm-baked (`-rocm`, no volume):
 
 ```sh
@@ -96,15 +111,17 @@ For the slim `latest` image add `-v /opt/rocm:/opt/rocm:ro` (or the versioned di
 
 ### Known limitations
 
-- Prompt passes are not split by layers. Beside decoding sessions a prompt runs in 512-token passes
-  (`TextSchedulingProfile{512, 1, 8}`), so other sessions wait at most one such pass; Gufo's in-tree
-  Flash-Next splits its passes instead.
+- Gufo's fused trunk routes (stacked SSM and attention projections, the SSM convolution epilogue,
+  shared-expert overlap) apply to GGUF tensors only. A Q6_K trunk (UD 3.1) runs its projections one stage
+  call at a time on the F16 matrix cores or the MMQ tier, which costs about 8 % of cold prefill against
+  0.2 (see below). Exports with a Q8_0 trunk run the trunk on Gufo's own kernels.
+- Decode weight prefetch into the MALL skips the extension's tensors (Gufo sizes it from GGUF types).
+- When several sessions decode together, Gufo's batched MoE path sends the routed experts through
+  `Linear`/`LinearGroup`; they run on the vector kernels there, not on `MoeFfn`'s routes.
 - IQ gate/up use two RoutedF16 GEMMs instead of the paired Q4_K/Q5_K kernel; IQ4_NL, Q5_0 and Q2_0
   wide (128-row) down tiles use the format-generic `RoutedF16GEMMKernel`.
-- The `Q4_K_M` MTP drafter's Q4_K/Q5_0 projections prefill on the tiled MMQ GEMM (dp4a), not the
-  F16 matrix cores; the trunk is unaffected.
-- The vision encoder is Gufo's (vendored) and is validated as far as loading (`--mmproj`); image
-  requests follow the built-in provider's path.
+- `src/kernels/rocm/kernels.hip.cpp` still carries kernels of the 0.2 executor that the stages no longer
+  call; they cost build time only.
 
 ## Quality and performance
 
@@ -115,8 +132,8 @@ Q5_0/Q2_0), the Q6_K head, the dense Q6_K/Q5_0 MMQ GEMM, the dense Q6_K F16 matr
 shapes (relative error ≤ 3e-4 against F64) and the token-embedding gather (IQ4_XS and Q8_0 rows equal to
 the CPU dequantizer). `routed_wmma_ops_test` checks the F16 routed route of every format on the 16-, 48- and
 128-row tiles against the MMQ tier and F64 (F16-vs-F64 error ≤ 2e-3 of output scale, about ten times
-closer to F64 than MMQ). Both pass on gfx1151 (Gufo v0.34.0, Nov 12 2026); they allocate only small
-tensors, so they run beside a loaded server.
+closer to F64 than MMQ). Both pass on gfx1151 (Gufo v0.38.1 and v0.37.0, Nov 30 2026); they allocate only
+small tensors, so they run beside a loaded server.
 
 `gufo bench --validate-prefill 32` (GPU prefill logits against the reference forward): cosine 0.9974,
 RMSE 0.20, same top token on UD 3.1; 0.9943 / 0.32 on the 2026-10 export.
@@ -180,24 +197,30 @@ release. Locally:
 
 ### Vendoring
 
-`src/qwen/` and `src/testing/compare/` are copies of Gufo's private `src/families/qwen` and
-`src/testing/compare` (external extensions cannot link those targets), **verbatim upstream after a
-mechanical transform**: includes rewritten to the extension API headers and family-owned symbols renamed
-into private namespaces (`gufo::hip`/`tokenization`/`speculative`/`testing` → `*_iq`,
-`gufo::models::qwen` → `gufo::models::qwen_iq`, `qfn_` → `fniq_`), so the extension links next to Gufo's
-own Qwen models. `tools/vendor.sh` owns the rules: `check <gufo-src>` fails on drift, `revendor <gufo-src>
-<rev>` re-emits the trees, `regenerate <gufo-src> <rev>` re-records the revision. `.upstream-rev` pins it
-(Gufo v0.34.0); `tools/iq-family.patch` is empty: all IQ code lives in this extension's own model and
-device layer.
+Only `src/kernels/rocm/mmq/` is vendored (GGML-derived, see `VENDOR.md` there); its symbols use the
+`fniq_` prefix so they link next to Gufo's own copy. `src/qwen/hip_common/rope.hpp` is a header from
+Gufo's Qwen family (MIT).
 
 ### Updating Gufo
 
-Pin the new release in `.upstream-rev`, `flake.nix`/`flake.lock` and the CI `RUNTIME_IMAGE`, run
-`tools/vendor.sh revendor`, rebuild, rerun the operator tests, `--validate-prefill` and the end-to-end
-workload, keep `api_version` at the lowest revision that has everything used, and bump `version`.
+Pin the new release in `.upstream-rev`, `flake.nix`/`flake.lock` and the CI `RUNTIME_IMAGE`, rebuild,
+rerun the operator tests, `--validate-prefill` and the end-to-end workload, keep `api_version` at the
+lowest revision that has everything used, and bump `version`. The Flash-Next extension headers are
+experimental: check `include/gufo/ext/families/qwen/models/flash_next/` and the runtime's stage call sites
+(`src/models/qwen38_flash_next/kernels/rocm/executor.cpp`, `batch.cpp`) for changes. A kernel or route
+change that alters a pass's arithmetic bumps `kArithmeticRevision` in `src/weight_source.cpp`, so cached
+snapshots of the old arithmetic miss.
 
 ## Release history
 
+- **0.3.0** (2026-11-30): runs on Gufo's shared Flash-Next runtime (Gufo 0.37+, pinned v0.38.1): a
+  `WeightSource` and `Stages` overrides replace the ~42K lines of runtime the extension carried. Fixes
+  found on the way: routed experts reaching `Linear` from Gufo's batched multi-session decode (two
+  sessions failed with "IQ projections are dense"); the 6144-column Q6_K attention output overran Gufo's
+  F16 input rows on every prompt pass (a device fault on long prompts); the decode staging is sized for
+  the widest projection input. Prompt passes take the same trunk route at every width, so a cache hit
+  with a short suffix gives the same greedy output as a full prefill (from bogdan-d's #2 for 0.2), and
+  the disk cache identity carries the extension's arithmetic revision.
 - **0.2.0** (2026-11-12): extension API 0.3 / Gufo 0.34.0, installable as a module; GGML Q2_0 without a
   Gufo core patch (`accepts_unsized_tensors`); text scheduling profile. UD 3.1 fixes: IQ4_XS token
   embeddings decoded 12 of 16 codes wrong (prompts misread, low MTP acceptance); Q6_K trunk prefill on the
@@ -212,10 +235,9 @@ workload, keep `api_version` at the lowest revision that has everything used, an
 - Model sources: Gufo 0.30.0 `src/models/qwen38_flash_next` (MIT), with the IQ3_S/IQ4_XS/IQ4_NL + Q6_K
   work re-applied from the `gufo-iq4_xs` fork
   (https://github.com/johandevlabs/gufo-iq4_xs/compare/b13c2fa6b6abf71266529f2c878e07704f28dfd7...912679bccb9e9b91c6ae4000fc017b83a2c630a7).
-- `Executor::RouteHints` "route staging drain": expert counts are awaited with a full stream drain rather
-  than the download event, adopted from the mikealanni/gufo fork (https://github.com/mikealanni/gufo),
-  which documents this driver defect (events completing while pinned-staging copies are still queued).
-- `src/qwen/`, `src/testing/compare/`: vendored from Gufo v0.34.0 (MIT), see Vendoring.
+- 0.3 is built on Gufo's Flash-Next `Stages`/`WeightSource` interface (gufo-org/gufo#1364, #1372, #1376),
+  following the EXL3 extension (gufo-org/qwen38-flash-next-exl3-gufo-extension).
+- `src/qwen/hip_common/rope.hpp`: from Gufo's Qwen family (MIT).
 - `src/kernels/rocm/mmq/` and the IQ grid/value tables in `src/kernels/rocm/iq_tables.hpp`: derived from
   ggml-org/llama.cpp (MIT, The ggml authors: `licenses/llama.cpp.txt`, `src/kernels/rocm/mmq/VENDOR.md`).
 - Namespace `gufo::models::flash_next_iq`; provider id `flash-next-iq`, artifact key `gguf:qwen4exp-iq`,
