@@ -268,6 +268,15 @@ struct Binder {
 /// A source for the Unsloth Dynamic checkpoints. See weight_source.hpp.
 class IqWeightSource final : public fn::WeightSource {
 public:
+  IqWeightSource() = default;
+  IqWeightSource(const IqWeightSource&) = delete;
+  IqWeightSource& operator=(const IqWeightSource&) = delete;
+  ~IqWeightSource() override {
+    if (draft_head_ != nullptr) {
+      (void)hipFree(draft_head_);
+    }
+  }
+
   [[nodiscard]] bool Probe(const std::string& model_path) const override {
     std::error_code ec;
     return std::filesystem::is_regular_file(model_path, ec);
@@ -487,13 +496,13 @@ public:
     if (!rocm::Q6KToQ8_0(output.data(), q8, output.rows(), output.cols(),
                          nullptr) ||
         hipDeviceSynchronize() != hipSuccess) {
-      hipFree(q8);
+      (void)hipFree(q8);
       if (error != nullptr) {
         *error = "Q6_K draft-head expansion failed";
       }
       return false;
     }
-    draft_head_ = q8;  // Freed with the process: the source owns it.
+    draft_head_ = q8;  // The source outlives the device model and executor.
     *head = fn::Tensor(q8, GgmlType::kQ8_0, output.cols(), output.rows());
     return true;
   }
@@ -549,7 +558,7 @@ private:
   std::deque<IqFormat> formats_;
   /// Host-shard payloads (the expanded IQ4_XS token embedding).
   std::vector<std::unique_ptr<std::vector<float>>> host_payloads_;
-  /// The Q8_0 draft head from DraftHead(); freed with the process.
+  /// The Q8_0 draft head from DraftHead(), freed with the source.
   void* draft_head_ = nullptr;
 };
 

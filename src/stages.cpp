@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <span>
 #include <string>
 #include <utility>
 
@@ -56,20 +57,6 @@ constexpr std::uint32_t kVecBatch = 8;
   return static_cast<rk::WeightType>(static_cast<std::uint32_t>(type));
 }
 
-/// Column-tile width for the routed expert GEMMs: the tile at or above twice
-/// the mean bucket, so most experts fit one tile with little padding.
-[[nodiscard]] int RoutedTileCols(std::uint32_t n_tokens, std::uint32_t n_used,
-                                 std::uint32_t n_experts) {
-  const std::uint32_t mean =
-      std::max<std::uint32_t>(1, n_tokens * n_used / std::max(n_experts, 1u));
-  for (int cols = 16; cols < 80; cols += 16) {
-    if (static_cast<std::uint32_t>(cols) >= 2 * mean) {
-      return cols;
-    }
-  }
-  return 80;
-}
-
 constexpr std::uint32_t kRoutedTileRowsNarrow = 16;
 constexpr std::uint32_t kRoutedTileRowsWide = 48;
 
@@ -81,17 +68,33 @@ constexpr std::uint32_t kRoutedTileRowsWide = 48;
 
 class IqStages final : public fn::Stages {
 public:
+  /// The decode-width Q8_1 staging, then (for checkpoints with Q6_K
+  /// projections wider than the hidden size) F16 rows of the widest pass for
+  /// those projections' prefill GEMMs.
   [[nodiscard]] std::size_t ScratchBytes(
       const fn::Limits& limits) const override {
-    return Q8Bytes(limits);
+    const std::uint64_t wide = WideHalfCols(limits);
+    return HalfOffset(limits) +
+           (wide == 0 ? 0
+                      : static_cast<std::size_t>(limits.max_batch) * wide *
+                            sizeof(__half));
   }
 
   bool Attach(const fn::Attachment& attachment, std::string* error) override {
-    (void)attachment;
-    (void)error;
+    const fn::Limits& limits = attachment.limits;
+    hidden_cols_ = HiddenCols(limits);
+    wide_half_cols_ = WideHalfCols(limits);
+    wide_half_rows_ = limits.max_batch;
+    wide_half_ = wide_half_cols_ == 0 || attachment.scratch == nullptr
+                     ? nullptr
+                     : reinterpret_cast<__half*>(
+                           static_cast<char*>(attachment.scratch) +
+                           HalfOffset(limits));
     // The GGML-derived MMQ tier keeps a per-device scratch arena.
-    if (fniq_mmq_init(0) != 0 && error != nullptr) {
-      *error = "IQ quantized GEMM tier initialization failed";
+    if (fniq_mmq_init(0) != 0) {
+      if (error != nullptr) {
+        *error = "IQ quantized GEMM tier initialization failed";
+      }
       return false;
     }
     return true;
@@ -103,9 +106,24 @@ public:
     if (!HasState(w)) {
       return ctx.defaults.Linear(ctx, w, in, out);
     }
-    if (in.ids != nullptr || in.slots != 1) {
+    if (in.ids != nullptr) {
+      // Routed experts reach Linear when the executor runs its own MoE path
+      // instead of MoeFfn (the batched decode of several sessions). Output
+      // row r of rows * slots reads input row r / slots through expert
+      // ids[r]. Those passes publish no routing hints for the tiled
+      // kernels, so they stay on the vector entries.
+      if (!Experts(ctx, w, in.x, in.ids, out, in.rows, in.slots,
+                   ctx.n_tokens, /*allow_tiled=*/false)) {
+        if (ctx.error != nullptr) {
+          *ctx.error = "IQ routed expert projection failed";
+        }
+        return false;
+      }
+      return true;
+    }
+    if (in.slots != 1) {
       if (ctx.error != nullptr) {
-        *ctx.error = "IQ projections are dense";
+        *ctx.error = "dense IQ projections take one slot per row";
       }
       return false;
     }
@@ -115,6 +133,41 @@ public:
         *ctx.error = "IQ projection failed";
       }
       return false;
+    }
+    return true;
+  }
+
+  /// The routed gate/up pair of the executor's own MoE path (see Linear):
+  /// one paired vector launch shares the activation quantization, and the
+  /// executor applies the SwiGLU. Anything else runs one Linear per job.
+  bool LinearGroup(const StageContext& ctx, std::span<const fn::LinearJob> jobs,
+                   const fn::LinearInput& in) override {
+    if (in.ids != nullptr && jobs.size() == 2 && HasState(jobs[0].w) &&
+        HasState(jobs[1].w)) {
+      const fn::Tensor& a = jobs[0].w;
+      const fn::Tensor& b = jobs[1].w;
+      const GgmlType type = FormatOfState(a);
+      if (type == FormatOfState(b) && a.rows() == b.rows() &&
+          a.cols() == b.cols() && a.experts() == b.experts()) {
+        if (fniq_mmq_moe_vec(static_cast<int>(type), a.data(), in.x, in.ids,
+                             jobs[0].out, static_cast<int>(a.rows()),
+                             static_cast<int>(a.cols()),
+                             static_cast<int>(in.rows),
+                             static_cast<int>(a.experts()),
+                             static_cast<int>(in.slots), ctx.stream, b.data(),
+                             jobs[1].out) != 0) {
+          if (ctx.error != nullptr) {
+            *ctx.error = "IQ routed gate/up projection failed";
+          }
+          return false;
+        }
+        return true;
+      }
+    }
+    for (const fn::LinearJob& job : jobs) {
+      if (!Linear(ctx, job.w, in, job.out)) {
+        return false;
+      }
     }
     return true;
   }
@@ -198,20 +251,101 @@ public:
   }
 
 private:
-  /// Per-call staging for the decode-width vector GEMMs: eight rows of the
-  /// widest projection (`hidden`) in Q8_1 layout.
-  [[nodiscard]] static std::size_t Q8Bytes(const fn::Limits& limits) {
-    std::uint64_t hidden = 2560;
-    if (!limits.layers.empty()) {
-      const auto cols =
-          limits.layers[0].tensor(fn::TensorId::kRouter).cols();
-      if (cols != 0) {
-        hidden = cols;
+  /// The hidden size: the router reads it, and the runtime's F16 input rows
+  /// (DefaultStages::HalfRows) always have room for that width.
+  [[nodiscard]] static std::uint64_t HiddenCols(const fn::Limits& limits) {
+    return limits.layers.empty()
+               ? 0
+               : limits.layers[0].tensor(fn::TensorId::kRouter).cols();
+  }
+
+  /// The widest Q6_K projection input the F16 prefill GEMM reads beyond the
+  /// hidden size (the 6144-column attention output in UD 3.1), or 0. The
+  /// runtime sizes its F16 input rows for the F16/BF16 tensors it uploads
+  /// itself, so these rows need their own staging.
+  [[nodiscard]] static std::uint64_t WideHalfCols(const fn::Limits& limits) {
+    const std::uint64_t hidden = HiddenCols(limits);
+    std::uint64_t widest = 0;
+    const auto take = [&](const fn::Tensor& w) {
+      if (HasState(w) && FormatOfState(w) == GgmlType::kQ6_K &&
+          w.experts() <= 1 && w.cols() % 256 == 0 && w.cols() > hidden) {
+        widest = std::max<std::uint64_t>(widest, w.cols());
       }
+    };
+    for (const auto& layer : limits.layers) {
+      for (auto id : kDenseIds) {
+        take(layer.tensor(id));
+      }
+    }
+    if (limits.mtp.valid()) {
+      for (auto id : kDenseIds) {
+        take(limits.mtp.tensor(id));
+      }
+    }
+    take(limits.output);
+    return widest;
+  }
+
+  [[nodiscard]] static std::size_t HalfOffset(const fn::Limits& limits) {
+    return (Q8Bytes(limits) + 255) / 256 * 256;
+  }
+
+  /// F16 rows of `x` for a Q6_K prefill GEMM with `k` input columns: the
+  /// runtime's shared copy up to the hidden size, this stage's own staging
+  /// above it; null when neither fits (the caller takes the MMQ route).
+  [[nodiscard]] const __half* HalfInput(const StageContext& ctx,
+                                        const float* x, std::uint32_t rows,
+                                        std::uint64_t k) const {
+    if (hidden_cols_ != 0 && k <= hidden_cols_ && rows == ctx.n_tokens) {
+      return static_cast<const __half*>(
+          ctx.defaults.HalfRows(ctx, x, static_cast<std::uint32_t>(k)));
+    }
+    if (wide_half_ == nullptr || k > wide_half_cols_ ||
+        rows > wide_half_rows_) {
+      return nullptr;
+    }
+    rk::NarrowActivations(x, wide_half_, false,
+                          static_cast<std::size_t>(rows) * k, ctx.stream);
+    return wide_half_;
+  }
+
+  static constexpr fn::TensorId kDenseIds[] = {
+      fn::TensorId::kSsmIn,     fn::TensorId::kSsmQkv,
+      fn::TensorId::kSsmGate,   fn::TensorId::kSsmAlphaBeta,
+      fn::TensorId::kSsmOut,    fn::TensorId::kAttnQkv,
+      fn::TensorId::kAttnQ,     fn::TensorId::kAttnK,
+      fn::TensorId::kAttnV,     fn::TensorId::kAttnOut,
+      fn::TensorId::kIndexerQ,  fn::TensorId::kIndexerK,
+      fn::TensorId::kRouter,    fn::TensorId::kShexpGate,
+      fn::TensorId::kShexpUp,   fn::TensorId::kShexpDown,
+      fn::TensorId::kNextnFcEmbedding,
+      fn::TensorId::kNextnFcHidden};
+
+  /// Per-call staging for the decode-width vector GEMMs: eight rows of the
+  /// widest projection input in Q8_1 layout. `Dense` quantizes for every
+  /// projection it runs — trunk, shared experts, draft block and the logits
+  /// head — so the width is the widest of them (the 6144-column attention
+  /// output projection), not the hidden size.
+  [[nodiscard]] static std::size_t Q8Bytes(const fn::Limits& limits) {
+    std::uint64_t width = 0;
+    const auto take = [&width](const fn::Tensor& w) {
+      width = std::max<std::uint64_t>(width, w.cols());
+    };
+    for (auto id : kDenseIds) {
+      for (const auto& layer : limits.layers) {
+        take(layer.tensor(id));
+      }
+      if (limits.mtp.valid()) {
+        take(limits.mtp.tensor(id));
+      }
+    }
+    take(limits.output);
+    if (width == 0) {
+      width = 2560;
     }
     return static_cast<std::size_t>(
         fniq_mmq_q8_1_bytes(static_cast<int>(kVecBatch),
-                            static_cast<int>(hidden)));
+                            static_cast<int>(width)));
   }
 
   /// out[t][m] = W[m][k] . x[t][k] for the stage-run dense formats: decode
@@ -224,9 +358,7 @@ private:
     const std::uint32_t rows = n_tokens;
     if (WidePrefill(ctx.phase, rows)) {
       if (type == GgmlType::kQ6_K && k % 256 == 0) {
-        const auto* x_half =
-            static_cast<const __half*>(ctx.defaults.HalfRows(ctx, x,
-                                                             uint32_t(k)));
+        const __half* x_half = HalfInput(ctx, x, rows, k);
         if (x_half != nullptr &&
             rk::DenseF16Gemm(w, x_half, out, rows, m, k, ctx.stream, 0,
                              WT(type))) {
@@ -312,7 +444,8 @@ private:
   /// caller when the formats fit its tile map).
   bool Experts(const StageContext& ctx, const fn::Tensor& w, const float* x,
                const std::int32_t* ids, float* out, std::uint32_t n_rows,
-               std::uint32_t n_used, std::uint32_t n_tokens) {
+               std::uint32_t n_used, std::uint32_t n_tokens,
+               bool allow_tiled = true) {
     const int M = static_cast<int>(w.rows());
     const int K = static_cast<int>(w.cols());
     const int E = static_cast<int>(w.experts());
@@ -324,6 +457,7 @@ private:
     // Verification keeps the same quantization and reduction as single-token
     // decoding even when top-k expansion produces more than 32 slot rows.
     const bool tiled =
+        allow_tiled &&
         (ctx.phase == Phase::kPrompt || n_rows > 4 * kVecBatch) &&
         MatrixRows(ctx.phase, n_tokens);
     int rc = -1;
@@ -375,11 +509,12 @@ private:
         rc = fniq_mmq_q5_0_moe_raw(w.data(), x, ids, out, M, K, T, E, U,
                                    ctx.stream);
         break;
-      case kGgmlQ2_0:
-        rc = fniq_mmq_q2_0_moe_raw(w.data(), x, ids, out, M, K, T, E, U,
-                                   ctx.stream);
-        break;
       default:
+        // GGML Q2_0 (type 42) is not a core GgmlType enumerator.
+        if (type == kGgmlQ2_0) {
+          rc = fniq_mmq_q2_0_moe_raw(w.data(), x, ids, out, M, K, T, E, U,
+                                     ctx.stream);
+        }
         break;
     }
     return rc == 0;
@@ -612,6 +747,10 @@ private:
 
   /// Per-pass tile-map geometry, produced by RouteHints and consumed by the
   /// gate/up/down launches of the same pass.
+  std::uint64_t hidden_cols_ = 0;
+  std::uint64_t wide_half_cols_ = 0;
+  std::uint32_t wide_half_rows_ = 0;
+  __half* wide_half_ = nullptr;
   std::uint32_t hints_tile_rows_ = kRoutedTileRowsNarrow;
   std::uint32_t hints_n_tiles_ = 0;
   std::uint32_t hints_wide_tiles_ = 0;

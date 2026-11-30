@@ -25,6 +25,10 @@ struct Format {
 };
 
 [[nodiscard]] inline Format FormatOf(GgmlType type) noexcept {
+  // GGML Q2_0 (type 42) is not a core GgmlType enumerator.
+  if (type == kGgmlQ2_0) {
+    return {kQ2_0BlockElements, kQ2_0BlockBytes};
+  }
   switch (type) {
     case GgmlType::kF32:
       return {1, 4};
@@ -39,8 +43,6 @@ struct Format {
       return {32, 24};
     case GgmlType::kIQ4_NL:
       return {32, 18};
-    case kGgmlQ2_0:
-      return {kQ2_0BlockElements, kQ2_0BlockBytes};
     case GgmlType::kIQ3_S:
       return {256, 110};
     case GgmlType::kIQ2_S:
