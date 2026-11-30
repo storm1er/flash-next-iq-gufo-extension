@@ -54,6 +54,14 @@ jobs:
             libicu-dev libcurl4-openssl-dev libssl-dev zlib1g-dev \
             libpng-dev libjpeg-dev libwebp-dev libopus-dev \
             libavformat-dev libavcodec-dev libavutil-dev libswscale-dev
+          # Gufo 0.35+ configures its NPU runtime against XRT's headers and
+          # libxrt_coreutil (only the lazily loaded NPU plugin links it; the
+          # images run GPU-only without it). XRT has no Ubuntu 24.04 package
+          # of that generation: take 2.25 from the lemonade-team PPA.
+          apt-get install -y --no-install-recommends software-properties-common gpg-agent
+          add-apt-repository -y ppa:lemonade-team/stable
+          apt-get update
+          apt-get install -y --no-install-recommends libxrt-dev
           # Gufo's Rust components need the toolchain its rust-toolchain.toml
           # pins (newer than Ubuntu's cargo); rustup installs it on first use.
           curl -fsS --proto '=https' --tlsv1.2 https://sh.rustup.rs |

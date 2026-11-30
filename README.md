@@ -160,7 +160,9 @@ export (same v0.34.0 build). Failures seen while getting here, and their fixes, 
 
 ### Build from source
 
-In a Gufo checkout of the pinned release (`.upstream-rev`, also pinned in `flake.nix`):
+In a Gufo checkout of the pinned release (`.upstream-rev`, also pinned in `flake.nix`). Gufo 0.35+ also
+needs XRT's headers and `libxrt_coreutil` to configure (on Ubuntu 24.04, `libxrt-dev` from the
+`lemonade-team/stable` PPA; see Gufo's `docs/install.md`):
 
 ```sh
 cmake --preset release -DGUFO_EXTENSION_DIRS=/path/to/flash-next-iq-gufo-extension \
