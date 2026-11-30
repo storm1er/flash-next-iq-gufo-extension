@@ -75,10 +75,19 @@ jobs:
 
       - name: Resolve pinned upstream revision
         id: rev
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           # .upstream-rev may hold an abbreviated SHA; checkout needs the full
           # commit SHA (branch/tag refspecs never match an abbreviation).
-          sha=$(curl -fsS "https://api.github.com/repos/gufo-org/gufo/commits/$(cat ext/.upstream-rev)" | jq -r .sha)
+          rev=$(tr -d '[:space:]' < ext/.upstream-rev)
+          if echo "$rev" | grep -Eq '^[0-9a-f]{40}$'; then
+            sha=$rev
+          else
+            # Authenticated: anonymous API calls from shared runners hit 403s.
+            sha=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/gufo-org/gufo/commits/$rev" | jq -r .sha)
+          fi
           echo "$sha" | grep -Eq '^[0-9a-f]{40}$'
           echo "full=$sha" >> "$GITHUB_OUTPUT"
 
