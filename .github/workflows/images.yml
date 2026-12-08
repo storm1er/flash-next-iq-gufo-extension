@@ -34,7 +34,7 @@ concurrency:
 env:
   IMAGE: ghcr.io/storm1er/flash-next-iq-gufo-extension
   # The stock runtime of the Gufo release in .upstream-rev.
-  RUNTIME_IMAGE: ghcr.io/gufo-org/toolboxes/gufo-runtime:0.38.1
+  RUNTIME_IMAGE: ghcr.io/gufo-org/toolboxes/gufo-runtime:0.40.0
 
 jobs:
   images:
