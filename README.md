@@ -31,8 +31,9 @@ adds only:
 Every fix and speed-up to Flash-Next in Gufo reaches this extension on the next pin bump.
 
 - **Maintainer:** [@storm1er](https://github.com/storm1er) — issues and pull requests on this repository.
-- **Gufo:** 0.37 or later (extension API `>= 0.3.46`); pinned to v0.40.0 `37f2000f` (tested with v0.38.1 `512920a9`), builds
-  and passes the operator tests against v0.37.0. 0.2.x is the release for Gufo 0.34.
+- **Gufo:** 0.37 or later (extension API `>= 0.3.46`); pinned to v0.40.0 `37f2000f` (built in CI and
+  smoke-tested against it in production), builds and passes the operator tests against v0.37.0.
+  0.2.x is the release for Gufo 0.34.
 - **Platforms:** Linux x86-64, AMD `gfx1151` (Strix Halo), ROCm 10.
 - **License:** MIT (source). Model weights: [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE);
   this repository ships no weights.
@@ -215,6 +216,9 @@ snapshots of the old arithmetic miss.
 
 ## Release history
 
+- **0.3.1** (2026-12-08): pin bump only — no source change since 0.3.0 beyond pinning Gufo v0.40.0
+  (extension API 0.3.67). `version` now follows the pin, per the release rule above. Smoke-tested in
+  production against v0.40.0: 13.2 s load, 55 tok/s single / 63 tok/s aggregate two sessions with MTP.
 - **0.3.0** (2026-11-30): runs on Gufo's shared Flash-Next runtime (Gufo 0.37+, pinned v0.38.1): a
   `WeightSource` and `Stages` overrides replace the ~42K lines of runtime the extension carried. Fixes
   found on the way: routed experts reaching `Linear` from Gufo's batched multi-session decode (two
