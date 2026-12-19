@@ -31,7 +31,7 @@ adds only:
 Every fix and speed-up to Flash-Next in Gufo reaches this extension on the next pin bump.
 
 - **Maintainer:** [@storm1er](https://github.com/storm1er) — issues and pull requests on this repository.
-- **Gufo:** 0.37 or later (extension API `>= 0.3.46`); pinned to v0.42.0 `4c07096a` (built in CI and
+- **Gufo:** 0.37 or later (extension API `>= 0.3.46`); pinned to v0.43.0 `b4ffa663` (built in CI and
   smoke-tested against it in production), builds and passes the operator tests against v0.37.0.
   0.2.x is the release for Gufo 0.34.
 - **Platforms:** Linux x86-64, AMD `gfx1151` (Strix Halo), ROCm 10.
@@ -75,7 +75,7 @@ gufo serve --host 0.0.0.0 --port 8080 llm \
 With the stock container, keep the module store in a volume and run the server with the same store:
 
 ```sh
-IMG=ghcr.io/gufo-org/toolboxes/gufo-runtime:0.42.0
+IMG=ghcr.io/gufo-org/toolboxes/gufo-runtime:0.43.0
 STORE="-v gufo-extensions:/ext -e GUFO_EXTENSIONS_DIR=/ext"
 docker run --rm --user 0:0 $STORE -v "$PWD:/src:ro" $IMG gufo extension install /src --yes
 docker run --rm --user 0:0 $STORE --device /dev/kfd --device /dev/dri \
@@ -94,7 +94,7 @@ with `--userns=keep-id`, as in Gufo's toolbox README, has not been tested with t
 
 ### Prebuilt containers
 
-CI publishes `gufo` v0.42.0 with this extension compiled in, slim (host `/opt/rocm` mounted read-only)
+CI publishes `gufo` v0.43.0 with this extension compiled in, slim (host `/opt/rocm` mounted read-only)
 and ROCm-baked (`-rocm`, no volume):
 
 ```sh
