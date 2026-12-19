@@ -83,6 +83,12 @@ constexpr std::uint32_t kRoutedTileRowsWide = 48;
 
 class IqStages final : public fn::Stages {
 public:
+  /// Text LoRA: Linear/LinearGroup write plain projections, and the
+  /// shared expert below applies its updates through AddAdapter.
+  [[nodiscard]] std::uint32_t Hooks() const override {
+    return fn::kTextAdapters;
+  }
+
   /// The decode-width Q8_1 staging, then (for checkpoints with Q6_K
   /// projections wider than the hidden size) F16 rows of the widest pass for
   /// those projections' prefill GEMMs.
@@ -449,10 +455,18 @@ private:
                n_tokens, up_w.rows(), up_w.cols())) {
       return false;
     }
+    if (!ctx.defaults.AddAdapter(ctx, fn::TensorId::kShexpGate, x,
+                                 s.shared_up, n_tokens) ||
+        !ctx.defaults.AddAdapter(ctx, fn::TensorId::kShexpUp, x,
+                                 s.shared_gate, n_tokens)) {
+      return false;
+    }
     rk::Swiglu(s.shared_up, s.shared_gate,
               static_cast<std::size_t>(n_tokens) * shared_ff, ctx.stream);
     return Dense(ctx, FormatOfState(down_w), down_w.data(), s.shared_up,
-                 s.shared_out, n_tokens, down_w.rows(), down_w.cols());
+                 s.shared_out, n_tokens, down_w.rows(), down_w.cols()) &&
+           ctx.defaults.AddAdapter(ctx, fn::TensorId::kShexpDown, s.shared_up,
+                                   s.shared_out, n_tokens);
   }
 
   /// One routed projection. Narrow passes take the vector entries; wide

@@ -31,9 +31,7 @@ adds only:
 Every fix and speed-up to Flash-Next in Gufo reaches this extension on the next pin bump.
 
 - **Maintainer:** [@storm1er](https://github.com/storm1er) — issues and pull requests on this repository.
-- **Gufo:** 0.37 or later (extension API `>= 0.3.46`); pinned to v0.42.0 `4c07096a` (built in CI and
-  smoke-tested against it in production), builds and passes the operator tests against v0.37.0.
-  0.2.x is the release for Gufo 0.34.
+- **Gufo:** 0.43 or later (extension API `>= 0.3.103`), pinned to v0.43.0 `b4ffa663`. For Gufo 0.34 use 0.2.x.
 - **Platforms:** Linux x86-64, AMD `gfx1151` (Strix Halo), ROCm 10.
 - **License:** MIT (source). Model weights: [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/main/LICENSE);
   this repository ships no weights.
@@ -58,8 +56,7 @@ projector (0.9 GB). Use the `Q8_0` drafter: it accepts noticeably more draft tok
 
 ### Install as a module (recommended)
 
-Into an installed Gufo 0.37+ (the `gufo-runtime` container, Nix `#sdk`, or a source build's SDK; see
-[Gufo extensions](https://github.com/gufo-org/gufo/blob/main/docs/extensions.md)):
+Use Gufo 0.43+ with the `gufo-runtime` container, Nix `#sdk` or a source build's SDK ([Gufo extensions](https://github.com/gufo-org/gufo/blob/main/docs/extensions.md)).
 
 ```sh
 gufo extension install flash_next_iq      # once listed in the Gufo extension registry
@@ -75,7 +72,7 @@ gufo serve --host 0.0.0.0 --port 8080 llm \
 With the stock container, keep the module store in a volume and run the server with the same store:
 
 ```sh
-IMG=ghcr.io/gufo-org/toolboxes/gufo-runtime:0.42.0
+IMG=ghcr.io/gufo-org/toolboxes/gufo-runtime:0.43.0
 STORE="-v gufo-extensions:/ext -e GUFO_EXTENSIONS_DIR=/ext"
 docker run --rm --user 0:0 $STORE -v "$PWD:/src:ro" $IMG gufo extension install /src --yes
 docker run --rm --user 0:0 $STORE --device /dev/kfd --device /dev/dri \
@@ -84,17 +81,13 @@ docker run --rm --user 0:0 $STORE --device /dev/kfd --device /dev/dri \
   $IMG gufo serve --host 0.0.0.0 --port 8080 llm ...   # as above
 ```
 
-Runtime images before 0.38 have no CA bundle for Git and registry sources (`@<commit>`, `flash_next_iq`
-fail with "SSL certificate ... unable to get local issuer certificate"); there, mount the host's, e.g.
-`-v /etc/ssl/certs:/etc/ssl/certs:ro -e SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt`.
-
 Under Docker, run as root (`--user 0:0`): as the image's unprivileged `gufo` user the 80 GiB weight upload
-fails to allocate its pinned staging buffer ("weight upload staging allocation failed"). Rootless Podman
-with `--userns=keep-id`, as in Gufo's toolbox README, has not been tested with this extension.
+fails to allocate its pinned staging buffer ("weight upload staging allocation failed").
+With rootless Podman, weight upload and generation passed on Gufo 0.43.0 with `--userns=keep-id:uid=1000,gid=1000`.
 
 ### Prebuilt containers
 
-CI publishes `gufo` v0.42.0 with this extension compiled in, slim (host `/opt/rocm` mounted read-only)
+CI publishes `gufo` v0.43.0 with this extension compiled in, slim (host `/opt/rocm` mounted read-only)
 and ROCm-baked (`-rocm`, no volume):
 
 ```sh
@@ -109,6 +102,12 @@ For the slim `latest` image add `-v /opt/rocm:/opt/rocm:ro` (or the versioned di
 `-v /opt/rocm/core-10.0:/opt/rocm:ro`, when `/opt/rocm` is only symlinks). Both images ship the `video`
 (44) and `render` (992) groups; the same keys work in compose. `gufo prompt`, `gufo chat` and
 `gufo bench` take the same model options.
+
+### Per-request text LoRA
+
+Add `--lora /models/adapter.gguf` to `gufo serve llm` to apply the adapter at scale 1 by default. For stock output on one chat completion, include `"lora":[{"id":0,"scale":0}]` in the request. Omitting `lora` or sending `[]` keeps the server defaults.
+
+To keep stock output by default, also pass `--lora-init-without-apply` and select the first adapter with `"lora":[{"id":0,"scale":1}]`. Gufo supports [Flash-Next mixer and shared-expert projections](https://github.com/gufo-org/gufo/blob/v0.43.0/docs/models/qwen3.8-flash-next.md#text-adapters) and refuses LoRA on Hadamard-folded bases. Routed-expert adapters and steering are unsupported with these stages.
 
 ### Known limitations
 
